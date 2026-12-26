@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>Train Tracker</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--bg:#0d1117;--card:#161b22;--text:#f0f3f6;--dim:#9da7b3;--acc:#3fb950;--line:#2b333d}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.4 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+.label{color:var(--dim);font-size:13px}
+.big{font-size:20px;font-weight:600;overflow-wrap:anywhere}
+svg{display:block;width:100%;max-width:300px;margin:auto}
+#speed{font-size:54px;font-weight:700;fill:var(--text)}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);text-align:center}
+#map{height:320px;border-radius:16px;margin-bottom:12px;background:var(--card);z-index:0}
+button{width:100%;padding:15px;border:0;border-radius:12px;background:var(--acc);color:#04130a;font-size:17px;font-weight:700}
+#status{text-align:center;color:var(--dim);font-size:14px;margin:8px 0}
+</style>
+</head>
+<body>
+<main>
+  <button id="btn">Start tracking</button>
+  <p id="status">Tap Start and allow location access.</p>
+
+  <section class="card">
+    <svg viewBox="0 0 200 130" role="img" aria-label="Speedometer">
+      <path d="M20 110 A80 80 0 0 1 180 110" fill="none" stroke="#2b333d" stroke-width="14" stroke-linecap="round"/>
+      <path id="arc" d="M20 110 A80 80 0 0 1 180 110" fill="none" stroke="#3fb950" stroke-width="14" stroke-linecap="round" pathLength="100" stroke-dasharray="0 200" opacity="0"/>
+      <text id="speed" x="100" y="102" text-anchor="middle">--</text>
+      <text x="100" y="122" text-anchor="middle" fill="#9da7b3" font-size="12">km/h</text>
+    </svg>
+    <div class="stats">
+      <div><div class="big" id="max">0</div><div class="label">Top km/h</div></div>
+      <div><div class="big" id="avg">0</div><div class="label">Moving avg</div></div>
+      <div><div class="big" id="dist">0.0</div><div class="label">km covered</div></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="label">You are near</div>
+    <div class="big" id="place">--</div>
+    <div class="label" style="margin-top:10px">Nearest railway station (straight line)</div>
+    <div class="big" id="station">--</div>
+    <div class="label" style="margin-top:10px" id="coords"></div>
+  </section>
+
+  <div id="map"></div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const MAX_DIAL = 160;
+let watchId = null, last = null, lastFixAt = 0, lock = null;
+let dist = 0, movingTime = 0, top = 0;
+let placeAt = null, placeTime = 0, placeBusy = false;
+let stations = [], stationsAt = null, stationsTime = 0, stationBusy = false;
+let map, marker, trail;
+
+if (window.L) {
+  map = L.map('map').setView([22.6, 79], 4);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+    {maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'}).addTo(map);
+  trail = L.polyline([], {color: '#1f6feb', weight: 4}).addTo(map);
+} else {
+  $('map').textContent = 'Map could not load. Speed still works.';
+}
+
+function metres(a, b) {
+  const r = Math.PI / 180;
+  const h = Math.sin((b.lat - a.lat) * r / 2) ** 2 +
+    Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+
+function showSpeed(kmh) {
+  $('speed').textContent = kmh === null ? '--' : Math.round(kmh);
+  const pct = Math.min((kmh || 0) / MAX_DIAL, 1) * 100;
+  $('arc').setAttribute('stroke-dasharray', pct + ' 200');
+  $('arc').setAttribute('opacity', pct > 0 ? 1 : 0);
+}
+
+function onFix(pos) {
+  const c = pos.coords;
+  const p = {lat: c.latitude, lon: c.longitude, t: pos.timestamp, acc: c.accuracy};
+  lastFixAt = Date.now();
+  $('status').textContent = 'Live. Accuracy about ' + Math.round(p.acc) + ' m' +
+    (p.acc > 100 ? ' (weak GPS, sit near a window)' : '');
+  $('coords').textContent = p.lat.toFixed(5) + ', ' + p.lon.toFixed(5);
+
+  // Phone GPS speed is best. Otherwise work it out from two good fixes.
+  let kmh = (c.speed !== null && c.speed >= 0) ? c.speed * 3.6 : null;
+  if (p.acc <= 100) {
+    if (!last) last = p;
+    else {
+      const d = metres(last, p), dt = (p.t - last.t) / 1000;
+      if (dt >= 3) {
+        const moved = d > Math.max(10, p.acc / 2);
+        if (kmh === null) kmh = moved ? d / dt * 3.6 : 0;
+        if (moved && d / dt < 100) {           // ignore impossible GPS jumps
+          dist += d; movingTime += dt;
+          if (trail) trail.addLatLng([p.lat, p.lon]);
+        }
+        last = p;
+      }
+    }
+    if (kmh !== null && kmh < 360) top = Math.max(top, kmh);
+  }
+  if (kmh !== null) showSpeed(kmh < 1.5 ? 0 : kmh);
+  $('max').textContent = Math.round(top);
+  $('dist').textContent = (dist / 1000).toFixed(1);
+  $('avg').textContent = movingTime ? Math.round(dist / movingTime * 3.6) : 0;
+
+  if (map) {
+    const ll = [p.lat, p.lon];
+    if (!marker) { marker = L.circleMarker(ll, {radius: 9, color: '#fff', fillColor: '#1f6feb', fillOpacity: 1}).addTo(map); map.setView(ll, 14); }
+    else { marker.setLatLng(ll); map.panTo(ll); }
+  }
+  updatePlace(p);
+  updateStation(p);
+}
+
+// Free service: ask at most once every 20 s, and only after moving.
+async function updatePlace(p) {
+  if (placeBusy || Date.now() - placeTime < 20000 || (placeAt && metres(placeAt, p) < 200)) return;
+  placeBusy = true; placeTime = Date.now();
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=en&lat=${p.lat}&lon=${p.lon}`);
+    if (!r.ok) throw new Error(r.status);
+    const a = (await r.json()).address || {};
+    const parts = [a.suburb || a.village || a.hamlet || a.neighbourhood, a.city || a.town || a.county, a.state_district, a.state];
+    $('place').textContent = [...new Set(parts.filter(Boolean))].join(', ') || 'Unnamed area';
+    placeAt = p;
+  } catch (e) {
+    if (!placeAt) $('place').textContent = 'Waiting for internet...';
+  }
+  placeBusy = false;
+}
+
+async function updateStation(p) {
+  showStation(p);
+  if (stationBusy || Date.now() - stationsTime < 30000 || (stationsAt && metres(stationsAt, p) < 5000)) return;
+  stationBusy = true; stationsTime = Date.now();
+  try {
+    const q = `[out:json][timeout:20];node["railway"~"^(station|halt)$"](around:20000,${p.lat},${p.lon});out;`;
+    const r = await fetch('https://overpass-api.de/api/interpreter', {method: 'POST', body: new URLSearchParams({data: q})});
+    if (!r.ok) throw new Error(r.status);
+    stations = (await r.json()).elements.filter(s => s.tags && (s.tags['name:en'] || s.tags.name));
+    stationsAt = p;
+    showStation(p);
+  } catch (e) {
+    if (!stationsAt) $('station').textContent = 'Waiting for internet...';
+  }
+  stationBusy = false;
+}
+
+function showStation(p) {
+  if (!stationsAt) return;
+  let best = null, bd = Infinity;
+  for (const s of stations) {
+    const d = metres(p, s);
+    if (d < bd) { bd = d; best = s; }
+  }
+  $('station').textContent = best
+    ? `${best.tags['name:en'] || best.tags.name}, ${(bd / 1000).toFixed(1)} km`
+    : 'None found within 20 km';
+}
+
+function onError(e) {
+  if (e.code === 1) { stop(); $('status').textContent = 'Location blocked. Allow it in your browser settings, then tap Start.'; }
+  else $('status').textContent = 'Searching for GPS signal...';
+}
+
+async function keepAwake() {
+  try { if (navigator.wakeLock && watchId !== null) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+function stop() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null; last = null;
+  if (lock) lock.release().catch(() => {});
+  $('btn').textContent = 'Start tracking';
+  showSpeed(null);
+}
+
+$('btn').onclick = () => {
+  if (watchId !== null) { stop(); $('status').textContent = 'Stopped.'; return; }
+  if (!navigator.geolocation) { $('status').textContent = 'This browser has no location support.'; return; }
+  $('status').textContent = 'Finding you...';
+  $('btn').textContent = 'Stop tracking';
+  watchId = navigator.geolocation.watchPosition(onFix, onError, {enableHighAccuracy: true, maximumAge: 0, timeout: 20000});
+  keepAwake();
+};
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden) keepAwake(); });
+
+// Don't show an old speed if GPS drops (tunnels, etc.)
+setInterval(() => { if (watchId !== null && lastFixAt && Date.now() - lastFixAt > 10000) showSpeed(null); }, 2000);
+</script>
+</body>
+</html>
